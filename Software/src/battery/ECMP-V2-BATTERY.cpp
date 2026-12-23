@@ -219,6 +219,9 @@ String EcmpV2Battery::get_uds_info_html() {
     case CMD_CLOSED_HOLD:
       content << "CLOSED HOLD (0x448=0x20)";
       break;
+    case CMD_OPENING:
+      content << "OPENING (0x342=0x81 -> 0x448=0x00)";
+      break;
   }
   content << "</h4>";
 
@@ -236,7 +239,7 @@ String EcmpV2Battery::get_uds_info_html() {
     default:
       content << "Unknown (" << String(CONTACTORS_STATE) << ")";
   }
-  content << "</h4>";
+  content << " | 0x4B4 B1: 0x" << String(BMS_STATE_4B4, HEX) << "</h4>";
 
   content << "<h4>TBMU Fault Type (0x373): ";
   switch (TBMU_FAULT_TYPE) {
@@ -423,6 +426,13 @@ void EcmpV2Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
         HV_BATT_REAL_CURR_HD = static_cast<int16_t>((rx_frame.data.u8[1] << 8) | rx_frame.data.u8[2]);
         HV_BATT_REAL_VOLT_HD = ((rx_frame.data.u8[3] & 0x3F) << 8) | rx_frame.data.u8[4];
         TBMU_FAULT_TYPE = (rx_frame.data.u8[7] & 0xE0) >> 5;
+      }
+      break;
+
+    case 0x4B4:
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (rx_frame.DLC >= 2) {
+        BMS_STATE_4B4 = rx_frame.data.u8[1];
       }
       break;
 
@@ -618,9 +628,12 @@ void EcmpV2Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
           UserRequestContactorReset = false;
           ContactorResetStatemachine = COMPLETED_STATE;
           timeSpentContactorReset = COMPLETED_STATE;
+          pid_welding_detection = NOT_SAMPLED_YET;
           cmd_state = CMD_IDLE;
           state_entered_ms = 0;
           closed_confirmed_ms = 0;
+          open_confirmed_ms = 0;
+          hv_discharged_ms = 0;
         }
       } else if (UserRequestBmsReset) {
         uint8_t sid = rx_frame.data.u8[1];
@@ -641,6 +654,8 @@ void EcmpV2Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
           cmd_state = CMD_IDLE;
           state_entered_ms = 0;
           closed_confirmed_ms = 0;
+          open_confirmed_ms = 0;
+          hv_discharged_ms = 0;
         }
       } else if (UserRequestCollisionReset) {
         uint8_t sid = rx_frame.data.u8[1];
@@ -672,6 +687,8 @@ void EcmpV2Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
           cmd_state = CMD_IDLE;
           state_entered_ms = 0;
           closed_confirmed_ms = 0;
+          open_confirmed_ms = 0;
+          hv_discharged_ms = 0;
         }
       } else if (UserRequestIsolationReset) {
         uint8_t sid = rx_frame.data.u8[1];
@@ -703,6 +720,8 @@ void EcmpV2Battery::handle_incoming_can_frame(CAN_frame rx_frame) {
           cmd_state = CMD_IDLE;
           state_entered_ms = 0;
           closed_confirmed_ms = 0;
+          open_confirmed_ms = 0;
+          hv_discharged_ms = 0;
         }
       }
       break;
@@ -762,7 +781,6 @@ uint16_t EcmpV2Battery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
 }
 
 void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
-  static bool auto_weld_reset_done = false;
   static uint8_t slice_5ms = 0;  // 0..199 (1000ms cycle — exact match to working 247ce62)
   static uint8_t sec_counter = 0;
   static unsigned long first_rx_ms = 0;
@@ -798,25 +816,65 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
   bool want_open = (datalayer.system.status.system_status == FAULT) || reset_active;
 
   if (want_open) {
-    if (cmd_state != CMD_IDLE) {
+    if (cmd_state == CMD_CLOSED_HOLD || cmd_state == CMD_PRECHARGE_REQ) {
+      // Staged Fiat 600e opening sequence: 0x342 B2=0x81 + 0x27A=4F 00 -> 90ms -> 0x448=0x00 -> confirm open
+      cmd_state = CMD_OPENING;
+      state_entered_ms = currentMillis;
+      closed_confirmed_ms = 0;
+      open_confirmed_ms = 0;
+      hv_discharged_ms = 0;
+    } else if (cmd_state == CMD_WAKE_EDGE) {
       cmd_state = CMD_IDLE;
       state_entered_ms = currentMillis;
       closed_confirmed_ms = 0;
+      open_confirmed_ms = 0;
+      hv_discharged_ms = 0;
     }
-  } else {
+  } else if (prev_want_open) {
+    want_open_cleared_ms = currentMillis;
+  }
+  prev_want_open = want_open;
+
+  // Track continuous HV-discharged settle time whenever idle (even while want_open is held)
+  if (cmd_state == CMD_IDLE) {
+    if (CONTACTORS_STATE == 0 && HV_BATT_REAL_VOLT_HD < 200 && HV_BATT_COP_VOLTAGE < 200) {
+      if (hv_discharged_ms == 0) {
+        hv_discharged_ms = currentMillis;
+      }
+    } else {
+      hv_discharged_ms = 0;
+    }
+  }
+
+  if (cmd_state == CMD_OPENING) {
+    unsigned long open_elapsed = currentMillis - state_entered_ms;
+    if (open_confirmed_ms == 0) {
+      if (open_elapsed >= 210 && (CONTACTORS_STATE == 0 || open_elapsed >= 600)) {
+        open_confirmed_ms = currentMillis;
+      }
+    } else if (currentMillis - open_confirmed_ms >= 80) {
+      cmd_state = CMD_IDLE;
+      state_entered_ms = currentMillis;
+      open_confirmed_ms = 0;
+      hv_discharged_ms = 0;
+    }
+  } else if (!want_open) {
     if (state_entered_ms == 0) {
       state_entered_ms = currentMillis;
     }
     unsigned long elapsed = currentMillis - state_entered_ms;
     switch (cmd_state) {
-      case CMD_IDLE:
+      case CMD_IDLE: {
         closed_confirmed_ms = 0;
-        if (elapsed >= 3000 && datalayer_battery->status.CAN_battery_still_alive > 0 && HV_BATT_REAL_VOLT_HD < 200 &&
-            HV_BATT_COP_VOLTAGE < 200) {
+        bool hv_discharged = (hv_discharged_ms != 0 && (currentMillis - hv_discharged_ms >= 1000));
+        bool clear_settled = (want_open_cleared_ms == 0 || (currentMillis - want_open_cleared_ms >= 500));
+        if (elapsed >= 3000 && hv_discharged && clear_settled &&
+            datalayer_battery->status.CAN_battery_still_alive > 0) {
           cmd_state = CMD_WAKE_EDGE;
           state_entered_ms = currentMillis;
         }
         break;
+      }
 
       case CMD_WAKE_EDGE:
         if (elapsed >= 150) {
@@ -833,12 +891,14 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
           } else if (currentMillis - closed_confirmed_ms >= 180) {
             cmd_state = CMD_CLOSED_HOLD;
             state_entered_ms = currentMillis;
+            auto_weld_reset_done = false;  // Re-arm auto weld reset for future open/close cycles
           }
         } else {
           closed_confirmed_ms = 0;
           if (elapsed >= 3000) {
             cmd_state = CMD_IDLE;
             state_entered_ms = currentMillis;
+            hv_discharged_ms = 0;
           }
         }
         break;
@@ -848,16 +908,20 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
           if (elapsed >= 500) {
             cmd_state = CMD_IDLE;
             state_entered_ms = currentMillis;
+            hv_discharged_ms = 0;
           }
         } else {
           state_entered_ms = currentMillis;
         }
         break;
+
+      case CMD_OPENING:
+        break;
     }
   }
 
-  // Never assert hv_bus_active (0x186 B2=0x01) during PRECHARGE — only in CLOSED_HOLD or IDLE turn-off weld check!
-  bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) || (cmd_state == CMD_IDLE && HV_BATT_REAL_VOLT_HD > 200);
+  // Only assert hv_bus_active in CMD_CLOSED_HOLD (real Fiat 600e keeps 0x186/1F8/398/4F1/526/586 idle during opening & discharge)
+  bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD);
 
   if (!reset_active) {
     transmit_uds_can(currentMillis);
@@ -871,7 +935,7 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
         if (timeSpentContactorReset == 0) {
           reset_log = "CONT: ";
         }
-        if (timeSpentContactorReset >= 4) {
+        if (cmd_state == CMD_IDLE && timeSpentContactorReset >= 4) {
           transmit_can_frame(&ECMP_DIAG_START);
           ContactorResetStatemachine = 1;
         }
@@ -902,15 +966,17 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
         UserRequestContactorReset = false;
         ContactorResetStatemachine = COMPLETED_STATE;
         timeSpentContactorReset = COMPLETED_STATE;
+        pid_welding_detection = NOT_SAMPLED_YET;
         cmd_state = CMD_IDLE;
         state_entered_ms = 0;
+        hv_discharged_ms = 0;
       }
     } else if (UserRequestBmsReset) {
       if (BmsResetStatemachine == 0) {
         if (timeSpentBmsReset == 0) {
           reset_log = "BMSRST: ";
         }
-        if (timeSpentBmsReset >= 4) {
+        if (cmd_state == CMD_IDLE && timeSpentBmsReset >= 4) {
           transmit_can_frame(&ECMP_DIAG_START);
           BmsResetStatemachine = 1;
         }
@@ -925,6 +991,7 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
         timeSpentBmsReset = COMPLETED_STATE;
         cmd_state = CMD_IDLE;
         state_entered_ms = 0;
+        hv_discharged_ms = 0;
       }
       if (++timeSpentBmsReset > 40) {
         reset_log += "TIMEOUT";
@@ -933,13 +1000,14 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
         timeSpentBmsReset = COMPLETED_STATE;
         cmd_state = CMD_IDLE;
         state_entered_ms = 0;
+        hv_discharged_ms = 0;
       }
     } else if (UserRequestCollisionReset) {
       if (CollisionResetStatemachine == 0) {
         if (timeSpentCollisionReset == 0) {
           reset_log = "CRASH: ";
         }
-        if (timeSpentCollisionReset >= 4) {
+        if (cmd_state == CMD_IDLE && timeSpentCollisionReset >= 4) {
           transmit_can_frame(&ECMP_DIAG_START);
           CollisionResetStatemachine = 1;
         }
@@ -960,13 +1028,14 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
         timeSpentCollisionReset = COMPLETED_STATE;
         cmd_state = CMD_IDLE;
         state_entered_ms = 0;
+        hv_discharged_ms = 0;
       }
     } else if (UserRequestIsolationReset) {
       if (IsolationResetStatemachine == 0) {
         if (timeSpentIsolationReset == 0) {
           reset_log = "ISO: ";
         }
-        if (timeSpentIsolationReset >= 4) {
+        if (cmd_state == CMD_IDLE && timeSpentIsolationReset >= 4) {
           transmit_can_frame(&ECMP_DIAG_START);
           IsolationResetStatemachine = 1;
         }
@@ -987,6 +1056,7 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
         timeSpentIsolationReset = COMPLETED_STATE;
         cmd_state = CMD_IDLE;
         state_entered_ms = 0;
+        hv_discharged_ms = 0;
       }
     }
   }
@@ -1028,6 +1098,12 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
         counter_40ms = (counter_40ms + 1) & 0x0F;
         if (cmd_state == CMD_IDLE) {
           TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
+        } else if (cmd_state == CMD_OPENING) {
+          if ((currentMillis - state_entered_ms) < 210) {
+            TX_342.data = {0x00, 0x00, 0x81, 0x28, 0x00, 0x00, 0x00, 0x80};
+          } else {
+            TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
+          }
         } else if (cmd_state == CMD_WAKE_EDGE || cmd_state == CMD_PRECHARGE_REQ) {
           TX_342.data = {0x00, 0x00, 0x41, 0x28, 0x00, 0x00, 0x00, 0x80};
         } else {
@@ -1046,6 +1122,12 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
       if ((slice_5ms % 10) == 5) {
         if (cmd_state == CMD_IDLE) {
           TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        } else if (cmd_state == CMD_OPENING) {
+          if (open_confirmed_ms == 0) {
+            TX_27A.data = {0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+          } else {
+            TX_27A.data = {0x4F, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+          }
         } else if (cmd_state == CMD_WAKE_EDGE) {
           if ((currentMillis - state_entered_ms) < 75) {
             TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
@@ -1066,6 +1148,8 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
           counter_100ms = (counter_100ms + 1) & 0x0F;
           if (cmd_state == CMD_IDLE || cmd_state == CMD_WAKE_EDGE) {
             TX_448.data.u8[1] = 0x00;
+          } else if (cmd_state == CMD_OPENING) {
+            TX_448.data.u8[1] = ((currentMillis - state_entered_ms) < 90 && CONTACTORS_STATE == 2) ? 0x20 : 0x00;
           } else if (cmd_state == CMD_PRECHARGE_REQ) {
             TX_448.data.u8[1] = 0x60;
           } else {
@@ -1126,7 +1210,9 @@ void EcmpV2Battery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_31E);
           break;
         case 7:
-          TX_3E2.data.u8[4] = (cmd_state == CMD_IDLE) ? 0x01 : 0x24;
+          TX_3E2.data.u8[4] =
+              (cmd_state == CMD_IDLE || (cmd_state == CMD_OPENING && (currentMillis - state_entered_ms) >= 180)) ? 0x01
+                                                                                                                : 0x24;
           transmit_can_frame(&TX_3E2);
           transmit_can_frame(&TX_482);
           break;

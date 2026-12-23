@@ -54,10 +54,21 @@ class EcmpV2Battery : public UdsCanBattery {
   static const int MAX_CELL_VOLTAGE_MV = 4250;
   static const int MIN_CELL_VOLTAGE_MV = 3000;
 
-  enum ContactorCmdState : uint8_t { CMD_IDLE = 0, CMD_WAKE_EDGE = 1, CMD_PRECHARGE_REQ = 2, CMD_CLOSED_HOLD = 3 };
+  enum ContactorCmdState : uint8_t {
+    CMD_IDLE = 0,
+    CMD_WAKE_EDGE = 1,
+    CMD_PRECHARGE_REQ = 2,
+    CMD_CLOSED_HOLD = 3,
+    CMD_OPENING = 4
+  };
   ContactorCmdState cmd_state = CMD_IDLE;
   unsigned long state_entered_ms = 0;
   unsigned long closed_confirmed_ms = 0;
+  unsigned long open_confirmed_ms = 0;
+  unsigned long hv_discharged_ms = 0;
+  unsigned long want_open_cleared_ms = 0;
+  bool prev_want_open = false;
+  bool auto_weld_reset_done = false;
 
   // Periodic TX timers
   unsigned long previousMillis10 = 0;
@@ -407,6 +418,7 @@ class EcmpV2Battery : public UdsCanBattery {
   uint16_t HV_BATT_ONLY_INSU_MINUS_RES = 0;
 
   uint8_t CONTACTORS_STATE = 0;
+  uint8_t BMS_STATE_4B4 = 0;
   uint8_t TBMU_FAULT_TYPE = 0;
   uint8_t CONTACTOR_OPENING_REASON = 0;
   uint8_t NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY = 34;
