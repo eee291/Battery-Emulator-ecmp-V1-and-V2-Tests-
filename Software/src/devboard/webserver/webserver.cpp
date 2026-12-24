@@ -527,6 +527,43 @@ void init_webserver() {
     request->send(204);
   });
 
+  // Dedicated authenticated command endpoint for Stellantis eCMP Advanced Controls tab
+  def_route_with_auth("/ecmpCommand", server, HTTP_POST, [](AsyncWebServerRequest* request) {
+    const AsyncWebParameter* batt_param =
+        request->hasParam("battery", true) ? request->getParam("battery", true) : request->getParam("battery");
+    const long batt_num = batt_param ? batt_param->value().toInt() : 1;
+    if (batt_num < 1 || batt_num > 3) {
+      request->send(400, "text/plain", "Invalid battery selection");
+      return;
+    }
+    const uint8_t index = static_cast<uint8_t>(batt_num - 1);
+    if (!ecmp_battery_available(index)) {
+      request->send(404, "text/plain", "Stellantis eCMP battery not active on this slot");
+      return;
+    }
+    const AsyncWebParameter* cmd_param =
+        request->hasParam("cmd", true) ? request->getParam("cmd", true) : request->getParam("cmd");
+    if (!cmd_param || cmd_param->value().isEmpty()) {
+      request->send(400, "text/plain", "Missing command");
+      return;
+    }
+    const AsyncWebParameter* p1_param =
+        request->hasParam("p1", true) ? request->getParam("p1", true) : request->getParam("p1");
+    const AsyncWebParameter* p2_param =
+        request->hasParam("p2", true) ? request->getParam("p2", true) : request->getParam("p2");
+    const int p1 = p1_param ? p1_param->value().toInt() : 0;
+    const int p2 = p2_param ? p2_param->value().toInt() : 0;
+
+    String msg;
+    if (!ecmp_execute_command(index, cmd_param->value(), p1, p2, msg)) {
+      request->send(400, "text/plain", msg.isEmpty() ? "Invalid command or parameter" : msg);
+      return;
+    }
+    AsyncWebServerResponse* response = request->beginResponse(200, "text/plain", msg.isEmpty() ? "OK" : msg);
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
+  });
+
   // Route for going to CAN tools web page
   def_route_with_auth("/canreplay", server, HTTP_GET, [](AsyncWebServerRequest* request) {
     request->send(request->beginResponse(200, "text/html", can_replay_processor()));

@@ -95,6 +95,20 @@ Battery* battery_at(unsigned index) {
 // HELP_SCRIPT lets any renderer explain its panels with data-h attributes (texts in help.json).
 const char page_start[] = INDEX_HTML_HEADER HELP_SCRIPT INDEX_HTML_SUBPAGE_STYLE
     R"html(h4{margin:.6em 0;line-height:1.2}
+.ecmp-card{background:#233038;border:1px solid #445661;border-radius:14px;padding:12px 14px;margin:10px 0;text-align:left}
+.ecmp-card h3{margin:0 0 8px;font-size:1.05em;color:#69c999;border-bottom:1px solid #3c4f5a;padding-bottom:6px}
+.ecmp-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:6px 14px;font-size:.92em}
+.ecmp-kv{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.07)}
+.ecmp-k{color:#aebbc4}.ecmp-v{font-weight:700;text-align:right}
+.ecmp-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px}
+.ecmp-row button{margin:0;padding:8px 13px;font-size:.92em}
+.ecmp-ok{background:#287c58}.ecmp-ok:hover{background:#1f6346}
+.ecmp-warn{background:#9a5b13}.ecmp-warn:hover{background:#7d490f}
+.ecmp-danger{background:#9b2c2c}.ecmp-danger:hover{background:#7b2222}
+.ecmp-in{background:#182228;color:#fff;border:1px solid #566b78;border-radius:8px;padding:7px 9px;font:inherit;width:82px}
+.ecmp-note{margin:6px 0 2px;font-size:.86em;color:#b8c7d1}
+.ecmp-fb{min-height:1.2em;margin:6px 0 8px;font-weight:700;color:#69f0ae;text-align:center}
+.ecmp-card details summary{cursor:pointer;font-weight:700;color:#d6e2e9;padding:4px 0}
 </style>)html" INDEX_HTML_NAV_START
     R"html(<button onclick="location.href='/cellmonitor'+location.search">Cellmonitor</button>)html" INDEX_HTML_NAV_END
     R"html(
@@ -106,7 +120,8 @@ const char render_error[] = "<p role='alert'>Battery information could not be lo
 // No template processor: transmit each fragment directly from flash or the owned section buffer.
 class AdvancedBatteryResponse : public AsyncAbstractResponse {
  public:
-  AdvancedBatteryResponse(unsigned index, uint8_t http_version) : AsyncAbstractResponse(nullptr), selected(index) {
+  AdvancedBatteryResponse(unsigned index, bool show_advanced, uint8_t http_version)
+      : AsyncAbstractResponse(nullptr), selected(index), advanced_tab(show_advanced) {
     _code = 200;
     _contentType = "text/html";
     _sendContentLength = false;
@@ -148,10 +163,12 @@ class AdvancedBatteryResponse : public AsyncAbstractResponse {
   }
 
  private:
-  enum class Stage { Start, Tabs, Panel, Status, Dtc, Commands, End, Done };
+  enum class Stage { Start, Tabs, ViewTabs, Panel, Status, Dtc, Commands, End, Done };
   Stage stage = Stage::Start;
   unsigned selected;
+  bool advanced_tab = false;
   unsigned tab = 0;
+  unsigned view_tab = 0;
   size_t command = 0;
   bool failed = false;
   bool owns_slot = true;
@@ -174,27 +191,63 @@ class AdvancedBatteryResponse : public AsyncAbstractResponse {
       switch (stage) {
         case Stage::Start:
           fragment = page_start;
-          stage = (battery2 || battery3) ? Stage::Tabs : Stage::Panel;
+          stage = (battery2 || battery3) ? Stage::Tabs : Stage::ViewTabs;
           return true;
         case Stage::Tabs:
           while (tab < 3) {
             const unsigned current = tab++;
             if (battery_at(current)) {
-              snprintf(small, sizeof(small), "<a class='battery-tab' href='/advanced?battery=%u'%s>Battery %u</a>",
-                       current + 1, current == selected ? " aria-current='page'" : "", current + 1);
+              snprintf(small, sizeof(small), "<a class='battery-tab' href='/advanced?battery=%u%s'%s>Battery %u</a>",
+                       current + 1, advanced_tab ? "&tab=advanced" : "",
+                       current == selected ? " aria-current='page'" : "", current + 1);
               fragment = small;
               return true;
             }
           }
+          stage = Stage::ViewTabs;
+          break;
+        case Stage::ViewTabs: {
+          if (!batt->get_status_renderer().has_advanced_tab()) {
+            stage = Stage::Panel;
+            break;
+          }
+          if (view_tab == 0) {
+            view_tab = 1;
+            snprintf(small, sizeof(small),
+                     "</nav><nav aria-label='Battery view'><a class='battery-tab' href='/advanced?battery=%u'%s>Battery Info</a>",
+                     selected + 1, !advanced_tab ? " aria-current='page'" : "");
+            fragment = small;
+            return true;
+          }
+          if (view_tab == 1) {
+            view_tab = 2;
+            snprintf(small, sizeof(small),
+                     "<a class='battery-tab' href='/advanced?battery=%u&tab=advanced'%s>Advanced Controls</a>",
+                     selected + 1, advanced_tab ? " aria-current='page'" : "");
+            fragment = small;
+            return true;
+          }
           stage = Stage::Panel;
           break;
+        }
         case Stage::Panel:
           fragment = "</nav><div class='battery-panel'>";
           stage = Stage::Status;
           return true;
         case Stage::Status: {
-          stage = Stage::Dtc;
           BatteryHtmlRenderer& renderer = batt->get_status_renderer();
+          if (advanced_tab && renderer.has_advanced_tab()) {
+            stage = Stage::End;
+            if (selected && !renderer.renders_own_battery_data()) {
+              fragment = "<p>Advanced controls are currently available only for Battery 1.</p>";
+            } else {
+              section = renderer.get_advanced_tab_html();
+              failed = renderer.html_render_failed() || !section;
+              fragment = failed ? render_error : section.c_str();
+            }
+            return true;
+          }
+          stage = Stage::Dtc;
           if (selected && !renderer.renders_own_battery_data()) {
             fragment = "<p>Advanced detailed information is currently available only for Battery 1.</p>";
           } else {
@@ -274,15 +327,18 @@ void send_advanced_battery_page(AsyncWebServerRequest* request) {
     }
     selected = value[0] - '1';
   }
-  if (!battery_at(selected)) {
+  Battery* batt = battery_at(selected);
+  if (!batt) {
     request->send(404, "text/plain", "This battery is not configured.");
     return;
   }
+  const bool show_advanced = request->hasParam("tab") && request->getParam("tab")->value() == "advanced" &&
+                             batt->get_status_renderer().has_advanced_tab();
   if (advanced_page_busy.exchange(true)) {
     request->send(503, "text/plain", "Battery information is busy. Please try again.");
     return;
   }
-  auto* response = new (std::nothrow) AdvancedBatteryResponse(selected, request->version());
+  auto* response = new (std::nothrow) AdvancedBatteryResponse(selected, show_advanced, request->version());
   if (!response) {
     advanced_page_busy.store(false);
     request->send(503, "text/plain", "Battery information could not be loaded. Please try again.");

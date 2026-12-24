@@ -21,6 +21,11 @@ class BatteryHtmlRenderer {
   // page keeps the status, diagnostics and buttons inside one battery-panel div, so closing it and
   // opening another is how a renderer splits its information into panels. Empty means nothing.
   virtual String get_command_prefix_html(const char* identifier) { return String(); }
+  // Optional second tab ("Advanced Controls") inside More Battery Info (/advanced?tab=advanced).
+  // Batteries that expose many diagnostic actions can keep the default Battery Info tab clean
+  // while streaming a dedicated controls view on demand.
+  virtual bool has_advanced_tab() const { return false; }
+  virtual String get_advanced_tab_html() { return String(); }
   // Reports failure of the most recent status or diagnostics render.
   virtual bool html_render_failed() const { return false; }
 
