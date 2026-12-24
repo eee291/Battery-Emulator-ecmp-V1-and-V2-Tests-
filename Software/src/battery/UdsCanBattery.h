@@ -68,6 +68,8 @@ class UdsBatteryHtmlRenderer : public BatteryHtmlRenderer {
   explicit UdsBatteryHtmlRenderer(UdsCanBattery& battery) : battery(battery) {}
 
   String get_status_html() override;
+  bool has_advanced_tab() const override;
+  String get_advanced_tab_html() override;
 
   // Reads only per-instance data (the battery's own dtc pointer and info
   // HTML), so the advanced page may also show it for battery 2/3.
@@ -137,6 +139,8 @@ class UdsCanBattery : public CanBattery, public IsoTp {
   //  - get_dtc_standard_code_string(): false for raw 6-digit hex codes, true
   //    for SAE-format codes (e.g. P0C9500).
   virtual String get_uds_info_html() { return String(); }
+  virtual bool has_uds_advanced_tab() const { return false; }
+  virtual String get_uds_advanced_html() { return String(); }
   virtual const char* get_dtc_json_filename() { return ""; }
   virtual bool get_dtc_standard_code_string() { return true; }
 

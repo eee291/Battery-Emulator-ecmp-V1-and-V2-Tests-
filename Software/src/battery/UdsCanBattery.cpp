@@ -537,6 +537,14 @@ String UdsBatteryHtmlRenderer::get_status_html() {
   return ret;
 }
 
+bool UdsBatteryHtmlRenderer::has_advanced_tab() const {
+  return battery.has_uds_advanced_tab();
+}
+
+String UdsBatteryHtmlRenderer::get_advanced_tab_html() {
+  return battery.get_uds_advanced_html();
+}
+
 bool UdsCanBattery::supports_read_DTC() {
   return true;
 }
