@@ -291,6 +291,34 @@ String byd_cell_balance_times_json(uint8_t index) {
   return target ? target->cell_balance_times_json() : String();
 }
 
+static EcmpBattery* ecmp_battery_at(uint8_t index) {
+  if (user_selected_battery_type != BatteryType::StellantisEcmp) {
+    return nullptr;
+  }
+  Battery* target = nullptr;
+  if (index == 0) {
+    target = battery;
+  } else if (index == 1 && user_selected_second_battery) {
+    target = battery2;
+  } else if (index == 2 && user_selected_triple_battery) {
+    target = battery3;
+  }
+  return target ? static_cast<EcmpBattery*>(target) : nullptr;
+}
+
+bool ecmp_battery_available(uint8_t index) {
+  return ecmp_battery_at(index) != nullptr;
+}
+
+bool ecmp_execute_command(uint8_t index, const String& cmd, int param1, int param2, String& response_msg) {
+  EcmpBattery* target = ecmp_battery_at(index);
+  if (!target) {
+    response_msg = "Stellantis eCMP battery not active on this slot";
+    return false;
+  }
+  return target->execute_web_command(cmd, param1, param2, response_msg);
+}
+
 Battery* create_battery(BatteryType type) {
   switch (type) {
     case BatteryType::None:

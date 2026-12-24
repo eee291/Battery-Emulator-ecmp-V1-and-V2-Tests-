@@ -42,6 +42,9 @@ bool request_byd_cell_balance_times(uint8_t index);
 bool set_byd_cell_balance_automation(uint8_t index, bool enabled);
 String byd_cell_balance_times_json(uint8_t index);
 
+bool ecmp_battery_available(uint8_t index);
+bool ecmp_execute_command(uint8_t index, const String& cmd, int param1, int param2, String& response_msg);
+
 extern uint16_t user_selected_max_pack_voltage_dV;
 extern uint16_t user_selected_min_pack_voltage_dV;
 extern uint16_t user_selected_max_cell_voltage_mV;
